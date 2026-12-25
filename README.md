@@ -1,5 +1,12 @@
 # Ảnh → G-code cho máy vẽ ESP32-S3
 
+<p align="center">
+  <img src="assets/may_ve_thuc_te.jpg" alt="Máy vẽ CNC hai trục thực tế: khung nhôm 350 × 350 mm, đầu bút servo, hộp điện chứa ESP32-S3 và driver TB6600" width="520">
+</p>
+
+**Video demo và tài liệu:** [Google Drive](https://drive.google.com/drive/folders/1qcvygMbAfRwJZWyDo7XucU_DSysAIUE8?usp=drive_link)
+· Đồ án chuyên ngành – Nhóm N09, Khoa Kỹ thuật Máy tính, UIT · GVHD: ThS. Trần Hoàng Lộc
+
 Web chuyển **ảnh đường nét** (tranh nét, chữ viết, sketch đen trắng) thành G-code cho máy vẽ của đồ án, rồi gửi qua Wi-Fi tới ESP32-S3.
 Firmware `esp32s3_plotter/` là **chuẩn duy nhất**: mọi lệnh, giới hạn và mô hình thời gian của web đều lấy từ đó (`FW` trong `js/core.js`).
 
