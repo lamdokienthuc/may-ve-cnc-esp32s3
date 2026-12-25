@@ -1,6 +1,6 @@
 /* ================================================================
-   Giao diện: nạp ảnh → chạy PlotCore → vẽ xem trước → gửi ESP32
-   ESP32 API (esp32_plotter.ino):
+   Giao diện: nạp ảnh → chạy PlotCore → vẽ xem trước → gửi ESP32-S3
+   ESP32-S3 API (esp32s3_plotter.ino):
      POST /gcode  (text/plain, toàn bộ file)  → 200 ok | 409 busy | 400 empty
      POST /cmd    (text/plain, lệnh đơn/đa dòng)
      POST /stop
@@ -15,7 +15,7 @@
 
   let result = null;        // kết quả pipeline gần nhất
   let fileBase = "drawing"; // tên file tải về
-  let srcMode = "image";    // nguồn G-code: "image" | "calib" | "ext"
+  let srcMode = "image";    // nguồn G-code: "image" | "calib" | "frame" (khung A4 setup) | "ext"
   let extFile = null;       // { text, name } khi mở file .gcode có sẵn
   let ws = null, wsWanted = false, wsTimer = null;
   let penPos = null, penTrail = [], machineRunning = false;
@@ -73,9 +73,20 @@
     }
   }
 
+  /** Khổ giấy: chọn A4 → vùng vẽ = tờ giấy; tự sửa ô vùng vẽ → về "Tùy chỉnh". */
+  const AREA_KEYS = ["areaX", "areaY", "areaW", "areaH"];
+  function applyPaper() {
+    const o = readOpt(), r = C.paperRect(o);
+    if (!r) return;
+    writeOpt({ areaX: r.x, areaY: r.y, areaW: r.w, areaH: r.h, margin: Math.max(o.margin, C.PAPERS[o.paper].margin) });
+    log(`Khổ giấy ${r.name}: vùng vẽ X${r.x} Y${r.y}, ${r.w}×${r.h} mm — đặt giấy khớp khung A4 trên mặt bàn`);
+  }
+
   for (const el of inputs) {
     el.addEventListener("input", () => {
       if (el.dataset.key === "threshold") document.querySelector('[data-key="autoThreshold"]').checked = false;
+      if (el.dataset.key === "paper") applyPaper();
+      else if (AREA_KEYS.includes(el.dataset.key)) document.querySelector('[data-key="paper"]').value = "custom";
       syncControls();
       saveOpt();
       schedule();
@@ -131,7 +142,8 @@
   let timer = null;
   function schedule(delay = 150) {
     clearTimeout(timer);
-    if (!pipe.hasImage() && srcMode === "image") return;
+    // Chưa có ảnh: không có gì để xử lý, nhưng vẫn vẽ lại khung máy / vùng vẽ / tờ giấy theo thông số mới
+    if (!pipe.hasImage() && srcMode === "image") { drawPreview(); return; }
     $("binMeta").textContent = "Đang xử lý…";
     timer = setTimeout(process, delay);
   }
@@ -146,27 +158,38 @@
     };
   }
 
+  /** Khung A4 setup: vẽ lên mặt bàn 2 khung A4 chung góc gốc X0 Y0. */
+  function frameResult(opt) {
+    const j = C.a4FrameJob(opt);
+    return {
+      calib: true, frame: true, opt: j.opt, gcode: j.gcode, bin: null, vec: { strokes: [] }, timing: { total: 0 },
+      mm: { strokes: j.strokes, place: { drawW: j.info.drawW, drawH: j.info.drawH },
+            rawCount: j.strokes.length, afterFilter: j.strokes.length, travelBefore: j.travelBefore },
+    };
+  }
+
   /** File .gcode có sẵn: mô phỏng theo firmware (analyzeGcode), gửi nguyên văn nếu hợp lệ. */
   function extResult(userOpt) {
     const opt = Object.assign({}, C.DEFAULTS, userOpt);
-    const a = C.analyzeGcode(extFile.text, opt);
-    const box = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
-    for (const s of a.strokes) for (const [x, y] of s) {
-      box.x0 = Math.min(box.x0, x); box.x1 = Math.max(box.x1, x);
-      box.y0 = Math.min(box.y0, y); box.y1 = Math.max(box.y1, y);
-    }
-    const has = a.strokes.length > 0;
+    const a0 = C.analyzeGcode(extFile.text, opt);
+    const box = C.traceBox(a0.strokes.flat()) || { x0: 0, y0: 0, x1: 0, y1: 0 };
+    const has = a0.strokes.length > 0;
+    // Dò vùng vẽ: chèn vòng G0 (bút nhấc) quanh khung bao vào ĐẦU file, phần còn lại giữ nguyên văn
+    const trace = opt.preTrace && has;
+    const text = trace ? C.withTrace(extFile.text, box) : extFile.text;
+    const a = trace ? C.analyzeGcode(text, opt) : a0;
     const e = a.est;
     return {
       ext: true, opt, bin: null, vec: { strokes: [] }, timing: { total: 0 },
       gcode: {
-        text: extFile.text,
+        text,
         validation: { ok: a.ok, errors: a.errors, warnings: a.warnings, outside: a.outside },
         stats: {
           strokes: a.strokes.length, penLifts: e.penDowns, penOps: e.penChanges,
           drawLen: e.drawLen, travelLen: e.travelLen, homeReturnLen: e.homeReturnLen,
           timeSec: e.timeSec, moveSec: e.moveUs / 1e6 + e.dwellMs / 1000, penSec: e.penMs / 1000, commSec: e.commMs / 1000,
-          lines: a.lines, linesSent: e.linesSent, bytes: new TextEncoder().encode(extFile.text).length,
+          lines: a.lines, linesSent: e.linesSent, bytes: new TextEncoder().encode(text).length,
+          traceLen: trace ? e.travelLen - a0.est.travelLen : 0, traceBox: trace ? box : null,
         },
       },
       mm: { strokes: a.strokes, place: { drawW: has ? box.x1 - box.x0 : 0, drawH: has ? box.y1 - box.y0 : 0 },
@@ -177,9 +200,11 @@
   /** Nguồn G-code: "image" (từ ảnh) | "calib" (mẫu hiệu chuẩn) | "ext" (file .gcode có sẵn). */
   function setMode(mode) {
     srcMode = mode;
-    const c = $("btnCalib"), x = $("btnExtFile");
+    const c = $("btnCalib"), x = $("btnExtFile"), f = $("btnA4Frame");
     c.textContent = mode === "calib" ? "Thoát mẫu hiệu chuẩn" : "Mẫu hiệu chuẩn";
     c.classList.toggle("primary", mode === "calib");
+    f.textContent = mode === "frame" ? "Thoát khung A4" : "Khung A4 (setup)";
+    f.classList.toggle("primary", mode === "frame");
     x.textContent = mode === "ext" ? "Thoát file .gcode" : "Gửi file .gcode có sẵn";
     x.classList.toggle("primary", mode === "ext");
   }
@@ -195,6 +220,14 @@
     if (srcMode === "calib") return backToImage();
     setMode("calib");
     log("Mẫu hiệu chuẩn: vuông 100 mm, tròn Ø80 (360 cạnh), vạch 2/1,5/1/0,8/0,6/0,4/0,3/0,2 mm");
+    schedule(0);
+  });
+
+  $("btnA4Frame").addEventListener("click", () => {
+    if (srcMode === "frame") return backToImage();
+    setMode("frame");
+    log("Khung A4 (setup lần đầu): máy sẽ HẠ BÚT vẽ lên mặt bàn khung A4 dọc 210×297 + ngang 297×210, góc gốc X0 Y0. " +
+      "Set Zero đúng gốc trước, kẹp bút (hoặc bút dạ/bút chì) rồi bấm Gửi lên máy.", "warn");
     schedule(0);
   });
 
@@ -217,7 +250,8 @@
   function process() {
     try {
       const o = readOpt();
-      result = srcMode === "calib" ? calibResult(o) : srcMode === "ext" ? extResult(o) : pipe.run(o);
+      result = srcMode === "calib" ? calibResult(o) : srcMode === "frame" ? frameResult(o)
+        : srcMode === "ext" ? extResult(o) : pipe.run(o);
     } catch (e) {
       result = null;
       log("Lỗi xử lý: " + (e && e.message ? e.message : e), "err");
@@ -266,7 +300,9 @@
     if (!result) { cv.width = cv.height = 1; return; }
     if (result.calib || result.ext) {
       cv.width = cv.height = 1;
-      $("binMeta").textContent = result.calib
+      $("binMeta").textContent = result.frame
+        ? "Khung A4 (setup) — không dùng ảnh. Bấm \"Thoát khung A4\" để quay về ảnh."
+        : result.calib
         ? "Mẫu hiệu chuẩn — không dùng ảnh. Bấm \"Thoát mẫu hiệu chuẩn\" để quay về ảnh."
         : `File G-code có sẵn: ${extFile.name} — không dùng ảnh. Bấm "Thoát file .gcode" để quay về ảnh.`;
       return;
@@ -347,6 +383,24 @@
     ctx.strokeRect(T.X(o.areaX), T.Y(o.areaY + o.areaH), o.areaW * T.s, o.areaH * T.s);
     ctx.setLineDash([]);
 
+    // Tờ giấy (khổ đang chọn) — vẽ đè lên vùng vẽ: nền trắng, viền nét đứt, nhãn khổ
+    const paper = C.paperRect(srcMode === "frame" ? readOpt() : o);
+    if (paper) {
+      const px = T.X(paper.x), py = T.Y(paper.y + paper.h), pw = paper.w * T.s, ph = paper.h * T.s;
+      ctx.fillStyle = css("--paper");
+      ctx.fillRect(px, py, pw, ph);
+      ctx.setLineDash([3 * dpr, 3 * dpr]);
+      ctx.strokeStyle = css("--paper-line");
+      ctx.lineWidth = 1 * dpr;
+      ctx.strokeRect(px, py, pw, ph);
+      ctx.setLineDash([]);
+      ctx.fillStyle = css("--paper-line");
+      ctx.font = `${11 * dpr}px Segoe UI, sans-serif`;
+      ctx.textAlign = "right";
+      ctx.fillText(`${paper.name} ${paper.w}×${paper.h}`, px + pw - 4 * dpr, py + 13 * dpr);
+      ctx.textAlign = "left";
+    }
+
     // Nhãn trục
     ctx.fillStyle = css("--muted");
     ctx.font = `${11 * dpr}px Segoe UI, sans-serif`;
@@ -368,8 +422,15 @@
         ctx.moveTo(T.X(cx), T.Y(cy)); ctx.lineTo(T.X(s[0][0]), T.Y(s[0][1]));
         const e = s[s.length - 1]; cx = e[0]; cy = e[1];
       }
-      ctx.moveTo(T.X(cx), T.Y(cy)); ctx.lineTo(T.X(o.homeX), T.Y(o.homeY)); // G28 do ESP32 gửi cuối job
+      ctx.moveTo(T.X(cx), T.Y(cy)); ctx.lineTo(T.X(o.homeX), T.Y(o.homeY)); // G28 firmware tự chạy cuối job
       ctx.stroke();
+      // Vòng dò vùng vẽ (bút nhấc) quanh khung bao
+      const tb = result.gcode.stats.traceBox;
+      if (tb) {
+        ctx.setLineDash([1.5 * dpr, 3 * dpr]);
+        ctx.lineWidth = 1.6 * dpr;
+        ctx.strokeRect(T.X(tb.x0), T.Y(tb.y1), (tb.x1 - tb.x0) * T.s, (tb.y1 - tb.y0) * T.s);
+      }
       ctx.globalAlpha = 1;
       ctx.setLineDash([]);
       // Nét vẽ
@@ -426,19 +487,20 @@
     const el = $("stats");
     if (!result) { el.innerHTML = ""; return; }
     const st = result.gcode.stats, mm = result.mm, p = mm.place;
-    const saved = mm.travelBefore > 0 ? (1 - st.travelLen / mm.travelBefore) * 100 : 0;
+    const saved = mm.travelBefore > 0 ? (1 - (st.travelLen - (st.traceLen || 0)) / mm.travelBefore) * 100 : 0;
     const items = [
       ["Số nét", st.strokes, `${mm.rawCount} nét thô → lọc, nối`],
       ["Số lần nhấc bút", st.penLifts, `${st.penOps} lệnh nhấc/hạ`],
       ["Quãng vẽ", `${(st.drawLen / 1000).toFixed(2)} m`, ""],
       ["Quãng chạy không", `${(st.travelLen / 1000).toFixed(2)} m`,
-        (result.calib ? "thứ tự cố định (mẫu đo)" : result.ext ? "theo thứ tự trong file"
+        (result.frame ? "1 nét liền (khung A4)" : result.calib ? "thứ tự cố định (mẫu đo)" : result.ext ? "theo thứ tự trong file"
           : result.opt.optimizeOrder ? `giảm ${saved.toFixed(0)}% so với chưa sắp` : "chưa sắp thứ tự") +
-        ` · gồm ${st.homeReturnLen.toFixed(0)} mm G28 về gốc`],
+        ` · gồm ${st.homeReturnLen.toFixed(0)} mm G28 về gốc` +
+        (st.traceLen ? ` · ${st.traceLen.toFixed(0)} mm dò vùng vẽ` : "")],
       ["Thời gian ước tính", fmtTime(st.timeSec),
         `chạy ${fmtTime(st.moveSec)} · bút ${fmtTime(st.penSec)} · truyền ${fmtTime(st.commSec)}`],
       ["Kích thước bản vẽ", `${p.drawW.toFixed(1)}×${p.drawH.toFixed(1)}`, "mm"],
-      ["Dung lượng", `${(st.bytes / 1000).toFixed(1)} KB`, `${st.linesSent} dòng gửi Pico (gồm G28)`],
+      ["Dung lượng", `${(st.bytes / 1000).toFixed(1)} KB`, `${st.linesSent} dòng lệnh (gồm G28)`],
     ];
     el.innerHTML = items.map(([k, v, s]) =>
       `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
@@ -502,7 +564,7 @@
     el.scrollTop = el.scrollHeight;
   }
 
-  /* ---------------- Kết nối ESP32 ---------------- */
+  /* ---------------- Kết nối ESP32-S3 ---------------- */
   function host() {
     return $("espHost").value.trim().replace(/^https?:\/\//i, "").replace(/^wss?:\/\//i, "").replace(/\/.*$/, "");
   }
@@ -510,7 +572,7 @@
     try { localStorage.setItem(STORE_KEY + ".host", host()); } catch (e) { /* bỏ qua */ }
   });
 
-  const NET_HINT = "Không gọi được ESP32. Kiểm tra: laptop đã bắt Wi-Fi máy vẽ, địa chỉ đúng, firmware đã có header CORS.";
+  const NET_HINT = "Không gọi được ESP32-S3. Kiểm tra: laptop đã bắt Wi-Fi máy vẽ, địa chỉ đúng, firmware đã có header CORS.";
 
   /** POST text/plain (request "simple" → trình duyệt không cần preflight). */
   function post(path, body, onProgress, timeoutMs) {
@@ -529,7 +591,7 @@
 
   const CMD_MAX_BYTES = 191; // CmdJob.line[192] trong esp32_plotter.ino
 
-  /** Gửi /cmd. 409 = ESP32 bỏ lệnh vì máy đang bận (firmware có bản vá 409). */
+  /** Gửi /cmd. 409 = ESP32-S3 bỏ lệnh vì máy đang bận (firmware có bản vá 409). */
   async function sendCmd(cmd, label, showReply) {
     log(`> ${label || cmd.replace(/\n/g, " | ")}`);
     const r = await post("/cmd", cmd);
@@ -539,6 +601,23 @@
     return r;
   }
 
+  /* ---------------- Tiếp tục / Về Home ---------------- */
+  let canResume = false, resuming = false;
+  function refreshMachineButtons() {
+    $("btnResume").disabled = !canResume || machineRunning;
+    $("btnGoHome").disabled = machineRunning;
+  }
+  $("btnResume").addEventListener("click", async () => {
+    log("> Tiếp tục job (POST /resume)");
+    resuming = true;
+    const r = await post("/resume", "");
+    if (r.ok) { log("Máy vẽ tiếp từ chỗ dừng: nhấc bút → về chỗ dừng → hạ bút → vẽ", "ok"); return; }
+    resuming = false;
+    if (r.status === 409) log("← 409 Không tiếp tục được: không có job dừng dở (đã Tắt motor, Set Zero, gửi file mới) hoặc máy đang bận", "warn");
+    else log(r.status ? `← Lỗi ${r.status}: ${r.text}` : NET_HINT, "err");
+  });
+  $("btnGoHome").addEventListener("click", () => sendCmd("G28", "Về Home (G28) — nhấc bút, về (0,0)"));
+
   /* ---------------- STOP: kiểm tra phản hồi, thất bại → cảnh báo đỏ + tự gửi lại ---------------- */
   let stopChain = 0, stopTimer = null;
   async function doStop(chain, attempt) {
@@ -547,10 +626,10 @@
     const warn = $("stopWarn");
     if (r.ok) {
       warn.hidden = true;
-      log(attempt ? `Đã dừng (sau ${attempt} lần gửi lại)` : "Đã dừng — ESP32 xác nhận STOP", "ok");
+      log(attempt ? `Đã dừng (sau ${attempt} lần gửi lại)` : "Đã dừng — ESP32-S3 xác nhận STOP", "ok");
       return;
     }
-    const why = r.status ? `HTTP ${r.status}` : r.text === "timeout" ? "không phản hồi sau 2 s" : "không kết nối được ESP32";
+    const why = r.status ? `HTTP ${r.status}` : r.text === "timeout" ? "không phản hồi sau 2 s" : "không kết nối được ESP32-S3";
     warn.innerHTML = `⚠ CHƯA DỪNG ĐƯỢC — đang tự gửi lại STOP (lần ${attempt + 1})` +
       `<small>${why} · ${esc(host())}. Nếu không được: tắt nguồn motor.</small>`;
     warn.hidden = false;
@@ -569,6 +648,7 @@
     setPill($("connPill"), "Đang kết nối…", "busy");
     ws.onopen = () => { setPill($("connPill"), "Đã kết nối", "ok"); log(`WebSocket ${url} đã kết nối`, "ok"); };
     ws.onclose = () => {
+      canResume = false; refreshMachineButtons();
       if (!wsWanted) { setPill($("connPill"), "Chưa kết nối"); return; }
       setPill($("connPill"), "Mất kết nối — thử lại…", "err");
       wsTimer = setTimeout(openWs, 2500);
@@ -581,11 +661,18 @@
         const s = String(d.status);
         const wasRunning = machineRunning;
         machineRunning = /^Running/i.test(s);
-        // Job mới bắt đầu (kể cả gửi từ web nhúng) → bỏ vết của job trước
-        if (machineRunning && !wasRunning) penTrail = [];
+        // Job mới bắt đầu (kể cả gửi từ web nhúng) → bỏ vết của job trước; Tiếp tục thì giữ vết
+        if (machineRunning && !wasRunning && !resuming) penTrail = [];
+        if (machineRunning) resuming = false;
         const cls = /error|timeout|stop/i.test(s) ? "err" : machineRunning ? "busy" : "ok";
         setPill($("machineStatus"), s, cls);
       }
+      if (d.resume !== undefined) {
+        const was = canResume;
+        canResume = !!d.resume;
+        if (canResume && !was) log("Job đang dừng dở — bấm 'Tiếp tục' để vẽ tiếp từ chỗ dừng, hoặc 'Về Home' để đưa bút về (0,0).", "warn");
+      }
+      refreshMachineButtons();
       if (d.ver) $("machineStatus").title = "Firmware " + d.ver;
       if (d.x !== undefined && d.y !== undefined) {
         const x = parseFloat(d.x), y = parseFloat(d.y);
@@ -630,9 +717,9 @@
     });
     btn.textContent = "Gửi lên máy";
     btn.disabled = false;
-    if (r.ok) log("ESP32 đã nhận file, bắt đầu vẽ", "ok");
+    if (r.ok) log("ESP32-S3 đã nhận file, bắt đầu vẽ", "ok");
     else if (r.status === 409) log("Máy đang chạy job khác (409) — chờ xong hoặc bấm STOP", "err");
-    else if (r.status === 507) log("SPIFFS không đủ chỗ (507) — file đã bị hủy, máy không chạy", "err");
+    else if (r.status === 507) log("File vượt bộ nhớ job của ESP32-S3 (507) — máy không chạy", "err");
     else if (r.status) log(`Lỗi ${r.status}: ${r.text}`, "err");
     else log(NET_HINT, "err");
   });
@@ -648,7 +735,7 @@
     const blob = new Blob([result.gcode.text], { type: "text/plain" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    const name = result.calib ? "mau_hieu_chuan" : result.ext ? extFile.name.replace(/\.[^.]+$/, "") : fileBase;
+    const name = result.frame ? "khung_A4_setup" : result.calib ? "mau_hieu_chuan" : result.ext ? extFile.name.replace(/\.[^.]+$/, "") : fileBase;
     a.download = `${name}.gcode`;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
@@ -662,14 +749,20 @@
   $("btnMotorsOff").addEventListener("click", async () => {
     const r = await sendCmd("M18", "Tắt motor (M18)");
     if (r.ok) log("Motor đã thả — vị trí không còn tin được. Đẩy bút về gốc, gửi M17 (ô lệnh trực tiếp) để bật lại motor, rồi bấm Set Zero. " +
-      "Pico KHÔNG tự bật motor khi jog/vẽ.", "warn");
+      "Firmware KHÔNG tự bật motor khi jog/vẽ.", "warn");
   });
 
   /* ---------------- Lệnh trực tiếp (/cmd) ---------------- */
   async function sendConsole() {
     const inp = $("cmdInput");
     const cmd = inp.value.trim();
-    if (!cmd) return;
+    if (!cmd) {
+      log(result
+        ? "Ô lệnh trực tiếp đang trống. Muốn chạy G-code đang xem trước (ảnh, Khung A4, mẫu hiệu chuẩn…) hãy bấm nút xanh \"Gửi lên máy\"."
+        : "Ô lệnh trực tiếp đang trống — gõ lệnh, ví dụ G1 X50 Y50 F3000, rồi bấm Gửi lệnh.", "warn");
+      inp.focus();
+      return;
+    }
     const n = new TextEncoder().encode(cmd).length;
     if (n > CMD_MAX_BYTES) {
       log(`Lệnh dài ${n} byte (tối đa ${CMD_MAX_BYTES}) — chương trình dài hãy dùng "Gửi file .gcode có sẵn"`, "err");
@@ -700,6 +793,13 @@
   drawPreview();
   renderValidation();
   log("Sẵn sàng. Chọn ảnh đường nét để bắt đầu.");
+  // Trang do chính máy vẽ phục vụ (http://192.168.4.1/, dấu do tools/build-web.js chèn vào):
+  // địa chỉ ESP32-S3 = địa chỉ trang, tự kết nối WebSocket — dùng được ngay trên điện thoại.
+  if (document.querySelector('meta[name="served-by"][content="esp32s3-plotter"]') && location.host) {
+    $("espHost").value = location.host;
+    log(`Trang do máy vẽ phục vụ — tự kết nối ${location.host}`, "ok");
+    $("btnConnect").click();
+  }
   // ?img=duong/dan/anh.png — nạp ảnh mẫu khi chạy qua HTTP server (dùng cho demo/test)
   const demo = params.get("img");
   if (demo) {

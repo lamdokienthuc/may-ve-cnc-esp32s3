@@ -1,6 +1,6 @@
 /* Test Node (không cần trình duyệt):  node test/run-tests.js
    - Mô hình firmware (estimateJob) khớp hành vi pico_cnc.ino / esp32_plotter.ino
-   - Định dạng G-code sinh ra chỉ gồm lệnh Pico hiểu
+   - Định dạng G-code sinh ra chỉ gồm lệnh firmware hiểu
    - Test âm: bộ kiểm tra chặn G-code sai
    - Chạy pipeline trên ảnh PNG trong ../Anh_test (ảnh JPEG chạy bằng run-browser.js) */
 "use strict";
@@ -22,9 +22,9 @@ check("thời gian nhấc/hạ bút = (105−50−1)·8 + 120 = 552 ms", C.PEN_M
 check("feed tối đa = MAX_SPEED_MM_S·60 = 4800 mm/min", D.maxFeed === 4800);
 {
   const e = C.estimateJob("G21 G90\nG0 Z1\nG1 Z0\nG0 Z1\nG0 Z1\n", Object.assign({}, D, { lineOverheadMs: 0 }));
-  check("bút chỉ tốn thời gian khi góc servo đổi (G0 Z1 lúc đang nhấc = 0)", e.penChanges === 2 && e.penMs === 2 * 552,
-    `penChanges=${e.penChanges}`);
-  check("ESP32 tự gửi G28 cuối job (5 dòng + G28 = 6 dòng gửi Pico)", e.linesSent === 6, `linesSent=${e.linesSent}`);
+  check("bút chỉ tốn thời gian khi góc servo đổi (G0 Z1 lúc đang nhấc = 0) + 1 lần PENCAL đầu job",
+    e.penChanges === 2 && e.penMs === 3 * 552, `penChanges=${e.penChanges} penMs=${e.penMs}`);
+  check("ESP32 tự gửi G28 cuối job (5 dòng + G28 = 6 dòng chạy)", e.linesSent === 6, `linesSent=${e.linesSent}`);
 }
 {
   // F modal riêng: G0 F không đổi tốc độ G1 → G1 dùng DEFAULT_FEED 25 mm/s
@@ -46,10 +46,37 @@ check("feed tối đa = MAX_SPEED_MM_S·60 = 4800 mm/min", D.maxFeed === 4800);
 }
 
 /* ---------- 2. Định dạng G-code sinh ra ---------- */
+console.log("— Web chính đóng gói trong firmware (esp32s3_plotter/web_assets.h)");
+{
+  const W = require("../tools/build-web.js");
+  const zlib = require("zlib");
+  const { assets, hash } = W.readAssets();
+  check("web_assets.h khớp mã nguồn web hiện tại (nếu FAIL: chạy node tools/build-web.js rồi nạp lại firmware)",
+    hash === W.sourceHash(), `${hash} vs ${W.sourceHash()}`);
+  check("giải nén từng file = đúng file nguồn (index.html có thêm dấu served-by)",
+    W.ASSETS.every(([url, file]) => assets[url] && zlib.gunzipSync(assets[url].gz).equals(W.transform(file, fs.readFileSync(path.join(__dirname, "..", file))))));
+}
+console.log("— Khổ giấy A4");
+{
+  const j = C.a4FrameJob(D);
+  const t = j.gcode.text;
+  check("khung A4 (setup): G-code hợp lệ", j.gcode.validation.ok, j.gcode.validation.errors.slice(0, 2).join("; "));
+  check("khung A4: 2 hình chữ nhật dọc 210×297 + ngang 297×210 tại gốc X0 Y0",
+    j.gcode.stats.strokes === 1 && /^G1 X210 Y297$/m.test(t) && /^G1 X297 Y210$/m.test(t) && /^G0 X0 Y0$/m.test(t), `nét=${j.gcode.stats.strokes}`);
+  const r = C.paperRect(Object.assign({}, D, { paper: "a4p" }));
+  check("A4 dọc: tờ giấy X0 Y0 210×297", r && r.x === 0 && r.y === 0 && r.w === 210 && r.h === 297);
+  check("Tùy chỉnh: không có tờ giấy", C.paperRect(D) === null);
+}
 console.log("— Định dạng G-code");
 {
   const strokes = [[[20, 20], [30.004, 20], [30, 40.126]], [[50, 50], [60, 60]]];
-  const g = C.generateGcode(strokes, D, { drawW: 1, drawH: 1, ox: 0, oy: 0 });
+  const gt = C.generateGcode(strokes, D, { drawW: 1, drawH: 1, ox: 0, oy: 0 });
+  const ct = gt.text.split("\n").filter((l) => l && !l.startsWith(";"));
+  check("dò vùng vẽ: sau phần mở đầu (bút đã nhấc), G0 1 vòng quanh khung bao X20..60 Y20..60",
+    ct.slice(4, 9).join("|") === "G0 X20 Y20|G0 X60 Y20|G0 X60 Y60|G0 X20 Y60|G0 X20 Y20" && ct[1] === "G0 Z1", ct.slice(4, 9).join(" | "));
+  check("dò vùng vẽ: quãng thêm = chu vi khung bao (tại đây điểm đầu = góc khung)", Math.abs(gt.stats.traceLen - 160) < 1e-9, `${gt.stats.traceLen}`);
+  check("dò vùng vẽ: không vượt ra ngoài các điểm của hình", C.validateGcode(gt.text, D).ok);
+  const g = C.generateGcode(strokes, Object.assign({}, D, { preTrace: false }), { drawW: 1, drawH: 1, ox: 0, oy: 0 });
   const code = g.text.split("\n").filter((l) => l && !l.startsWith(";"));
   check("mở đầu: G21 G90 / G0 Z1 / G0 F4800 / G1 F3000",
     code.slice(0, 4).join("|") === "G21 G90|G0 Z1|G0 F4800|G1 F3000", code.slice(0, 4).join(" | "));
@@ -78,7 +105,8 @@ console.log("— Mẫu hiệu chuẩn");
   const rmax = Math.max(...j.strokes[1].map(([x, y]) => Math.abs(Math.hypot(x - j.strokes[1][0][0] + 40, y - j.strokes[1][0][1]) - 40)));
   check("đường tròn Ø80 có đúng 360 cạnh", g1 === 360, `${g1} dòng G1, lệch bán kính ≤ ${rmax.toExponential(1)} mm`);
   // vạch: khoảng cách trong G-code (sau làm tròn 2 chữ số) đúng từng nhóm
-  const xs = [...j.gcode.text.matchAll(/^G0 X([\d.]+) Y[\d.]+$/gm)].map((m) => +m[1]).slice(2);
+  // điểm đầu mỗi nét = dòng G0 ngay trước "G1 Z0" (bỏ qua vòng dò vùng vẽ); bỏ 2 nét đầu (vuông, tròn)
+  const xs = [...j.gcode.text.matchAll(/^G0 X([\d.]+) Y[\d.]+\nG1 Z0$/gm)].map((m) => +m[1]).slice(2);
   const ok = C.CALIB_SPACINGS.every((s, g) => xs.slice(g * 5, g * 5 + 5).every((x, i, a) => i === 0 || Math.abs(x - a[i - 1] - s) < 1e-6));
   check("vạch song song: 8 nhóm × 5 vạch, khoảng cách 2…0,2 mm chính xác sau làm tròn", ok && xs.length === 40,
     C.CALIB_SPACINGS.join(" / "));
@@ -113,11 +141,11 @@ console.log("— File .gcode có sẵn");
     ["STOP trong file", "G0 X20 Y20\nSTOP\n", /STOP nằm trong file/],
     ["M3 S1000", "M3 S1000\n", /M3\/M5/],
     ["dòng Z đứng một mình", "Z5\n", /GÓC SERVO/],
-    ["dòng > 96 ký tự", "G1 X20 Y20 (" + "x".repeat(100) + ")\n", /Pico chỉ giữ 96/],
+    ["dòng > 96 ký tự", "G1 X20 Y20 (" + "x".repeat(100) + ")\n", /firmware chỉ giữ 96/],
     ["G0 ngoài vùng", "G0 X5 Y5\n", /ngoài vùng/],
     // X330 nằm trong vùng 10..340; +20 theo G91 → X350 ra ngoài
     ["G91 tương đối ra ngoài vùng", "G0 X330 Y20\nG91\nG0 X20 Y0\nG90\n", /Dòng 3: điểm G0 X350/],
-    ["vượt ngưỡng SPIFFS", "G0 X20 Y20\n".repeat(20), /vượt ngưỡng/, { maxFileKB: 0.1 }],
+    ["vượt ngưỡng an toàn", "G0 X20 Y20\n".repeat(20), /vượt ngưỡng/, { maxFileKB: 0.1 }],
   ];
   for (const [name, text, re, extra] of bad) {
     const r = C.analyzeGcode(text, Object.assign({}, D, extra || {}));
@@ -143,7 +171,7 @@ const neg = [
   ["hạ bút sai dạng (G0 Z0)", "G0 Z0\nG0 Z1\n", /hạ bút phải là/],
   ["lệnh lạ (G28 trong file)", "G28\n", /không thuộc tập lệnh/],
   ["cuối file bút vẫn hạ", "G0 X20 Y20\nG1 Z0\nG1 X30 Y30\n", /bút vẫn đang hạ/],
-  ["file vượt ngưỡng SPIFFS", "; " + "a".repeat(80) + "\n", /vượt ngưỡng/, { maxFileKB: 0.05 }],
+  ["file vượt ngưỡng an toàn", "; " + "a".repeat(80) + "\n", /vượt ngưỡng/, { maxFileKB: 0.05 }],
 ];
 for (const [name, text, re, extra] of neg) {
   const v = C.validateGcode(text, Object.assign({}, D, extra || {}));

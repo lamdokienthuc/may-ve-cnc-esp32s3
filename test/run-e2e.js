@@ -10,7 +10,7 @@ const path = require("path");
 const os = require("os");
 
 const ROOT = path.join(__dirname, "..");
-const INO = process.argv[2] || path.join(ROOT, "esp32_plotter", "esp32_plotter.ino");
+const INO = process.argv[2] || path.join(ROOT, "esp32s3_plotter", "esp32s3_plotter.ino");
 const CHROME = process.env.CHROME || "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const OUT = path.join(__dirname, "output");
 const WEB = "http://127.0.0.1:5174", ESP = "http://127.0.0.1:8081";
@@ -69,6 +69,18 @@ async function main() {
     await waitFor("!!window.PlotApp");
     await js(`(()=>{const h=document.getElementById('espHost');h.value='127.0.0.1:8081';h.dispatchEvent(new Event('change'));})()`);
 
+    // B0: chưa có ảnh, chọn khổ A4 → khung xem trước vẽ lại NGAY (không cần F5)
+    await sleep(300);
+    const pv = () => js("document.getElementById('previewCanvas').toDataURL()");
+    const pv0 = await pv();
+    await js(`(()=>{const p=document.querySelector('[data-key="paper"]');p.value='a4p';p.dispatchEvent(new Event('input'));})()`);
+    await sleep(200);
+    check("B0 chưa có ảnh: chọn A4 dọc → xem trước hiện tờ giấy ngay", (await pv()) !== pv0);
+    await js(`(()=>{const p=document.querySelector('[data-key="paper"]');p.value='custom';
+      const v={areaX:10,areaY:10,areaW:330,areaH:330,margin:5};for(const k in v){const e=document.querySelector('[data-key='+k+']');e.value=v[k];e.dispatchEvent(new Event('input'));}})()`);
+    await sleep(200);
+    check("B0 về Tùy chỉnh → xem trước trở lại như cũ", (await pv()) === pv0);
+
     // B1: file .gcode hợp lệ → xem trước → gửi nguyên văn
     const okFile = path.join(__dirname, "gcode_samples", "ngoai_hop_le.gcode");
     await js("document.body.dataset.ready=''");
@@ -80,10 +92,14 @@ async function main() {
       await js("!document.getElementById('btnSend').disabled && document.getElementById('btnExtFile').textContent==='Thoát file .gcode'"));
     await shot("e2e_B1_file_hop_le.png");
     await js("document.getElementById('btnSend').click()");
-    await waitFor("document.getElementById('log').innerText.includes('ESP32 đã nhận file')");
+    await waitFor("document.getElementById('log').innerText.includes('ESP32-S3 đã nhận file')");
     let L = await mockLog();
     const sent = L.filter((r) => r.path === "/gcode").pop();
-    check("B1 gửi NGUYÊN VĂN file lên /gcode", sent && sent.bytes === fs.statSync(okFile).size, sent && `${sent.bytes} B`);
+    const extSent = await js("PlotApp.gcode()");
+    check("B1 gửi lên /gcode: vòng dò vùng vẽ ở đầu + NGUYÊN VĂN file phía sau",
+      sent && sent.bytes === Buffer.byteLength(extSent) && sent.body.startsWith("; Do vung ve") &&
+      extSent.endsWith(fs.readFileSync(okFile, "utf8")) && /^G0 X60 Y60\nG0 X260 Y60\nG0 X260 Y200\nG0 X60 Y200\nG0 X60 Y60$/m.test(extSent),
+      sent && `${sent.bytes} B`);
 
     // B5: vết bút thật (WebSocket) không được đè lên bản xem trước của ảnh khác
     const penPixels = () => js(`(()=>{const c=document.getElementById('penCanvas');const d=c.getContext('2d')
@@ -121,6 +137,32 @@ async function main() {
     await sleep(300);
     check("B5 job mới bắt đầu → xóa vết job trước", (await penPixels()) < 400);
     await wsMsg({ status: "Idle", x: 0, y: 0, ready: true });
+
+    // B6: STOP giữa job → Tiếp tục (giữ vết đã vẽ) / Về Home
+    check("B6 chưa có job dừng dở → nút Tiếp tục tắt", await js("document.getElementById('btnResume').disabled"));
+    for (const [i, [x, y]] of path5.entries()) {
+      await wsMsg({ status: `Running ${i * 10}%`, x, y, ready: false, resume: false });
+      await sleep(60);
+    }
+    await wsMsg({ status: "Stopped", x: 60, y: 60, ready: true, resume: true });
+    check("B6 job dừng dở → nút Tiếp tục bật", await waitFor("!document.getElementById('btnResume').disabled"));
+    await mockSet("resume=1");
+    await js("document.getElementById('btnResume').click()");
+    check("B6 Tiếp tục gửi POST /resume",
+      await waitFor("document.getElementById('log').innerText.includes('vẽ tiếp từ chỗ dừng')") &&
+      (await mockLog()).some((r) => r.path === "/resume"));
+    await wsMsg({ status: "Running 50%", x: 70, y: 60, ready: false, resume: false });
+    await sleep(300);
+    check("B6 tiếp tục → GIỮ vết đã vẽ trước khi dừng", (await penPixels()) > 1000);
+    check("B6 đang chạy → tắt nút Tiếp tục và Về Home",
+      await js("document.getElementById('btnResume').disabled && document.getElementById('btnGoHome').disabled"));
+    await wsMsg({ status: "Idle", x: 0, y: 0, ready: true, resume: false });
+    await mockSet("resume=0");
+    await sleep(200);
+    await js("document.getElementById('btnGoHome').click()");
+    await sleep(400);
+    check("B6 Về Home gửi G28 qua /cmd", (await mockLog()).some((r) => r.path === "/cmd" && r.body === "G28"));
+    await shot("e2e_B6_tiep_tuc.png");
     await js("document.getElementById('btnConnect').click()"); // ngắt WS
 
     // B1: file lỗi → liệt kê số dòng + lý do, chặn gửi
@@ -132,6 +174,40 @@ async function main() {
     check("B1 file lỗi: chặn gửi", !s.valid && (await js("document.getElementById('btnSend').disabled")));
     check("B1 file lỗi: liệt kê lỗi kèm số dòng", items.filter((x) => /^Dòng \d+:/.test(x)).length >= 9, `${items.length} mục`);
     await shot("e2e_B1_file_loi.png");
+
+    // B7: khung A4 (setup lần đầu) + chọn khổ giấy
+    await js("document.body.dataset.ready=''");
+    await js("document.getElementById('btnA4Frame').click()");
+    await waitFor("document.body.dataset.ready==='1'");
+    s = await js("PlotApp.summary()");
+    check("B7 Khung A4 (setup): G-code hợp lệ, 1 nét liền, nút đổi thành 'Thoát khung A4'",
+      s && s.calib && s.valid && s.strokes === 1 && (await js("document.getElementById('btnA4Frame').textContent")) === "Thoát khung A4",
+      JSON.stringify(s));
+    const frameText = await js("PlotApp.gcode()");
+    check("B7 khung A4 gồm dọc 210×297 và ngang 297×210 tại gốc X0 Y0",
+      /^G1 X210 Y297$/m.test(frameText) && /^G1 X297 Y210$/m.test(frameText));
+    await shot("e2e_B7_khung_A4.png");
+    await js("document.getElementById('btnSend').click()");
+    await waitFor("document.getElementById('log').innerText.split('ESP32-S3 đã nhận file').length > 2");
+    L = await mockLog();
+    const sentFrame = L.filter((r) => r.path === "/gcode").pop();
+    check("B7 gửi khung A4 lên /gcode", sentFrame && sentFrame.bytes === Buffer.byteLength(frameText), sentFrame && `${sentFrame.bytes} B`);
+    const nCmd = (await mockLog()).filter((r) => r.path === "/cmd").length;
+    await js("document.getElementById('cmdInput').value='';document.getElementById('btnCmdSend').click()");
+    check("B7 bấm 'Gửi lệnh' khi ô trống → nhắc dùng 'Gửi lên máy', không gửi gì",
+      await waitFor("document.getElementById('log').innerText.includes('hãy bấm nút xanh \"Gửi lên máy\"')") &&
+      (await mockLog()).filter((r) => r.path === "/cmd").length === nCmd);
+    await js("document.getElementById('btnA4Frame').click()"); // thoát
+    const area = () => js("['areaX','areaY','areaW','areaH','margin'].map(k=>+document.querySelector(`[data-key=${k}]`).value).join(',')");
+    await js(`(()=>{const p=document.querySelector('[data-key="paper"]');p.value='a4p';p.dispatchEvent(new Event('input'));})()`);
+    check("B7 chọn A4 dọc → vùng vẽ X0 Y0 210×297, lề ≥ 10", (await area()) === "0,0,210,297,10", await area());
+    await sleep(400);
+    await shot("e2e_B7_giay_A4_doc.png");
+    await js(`(()=>{const p=document.querySelector('[data-key="paper"]');p.value='a4l';p.dispatchEvent(new Event('input'));})()`);
+    check("B7 chọn A4 ngang → vùng vẽ 297×210", (await area()) === "0,0,297,210,10", await area());
+    await js(`(()=>{const e=document.querySelector('[data-key="areaW"]');e.value='250';e.dispatchEvent(new Event('input'));})()`);
+    check("B7 tự sửa vùng vẽ → khổ giấy về 'Tùy chỉnh'", (await js("document.querySelector('[data-key=\"paper\"]').value")) === "custom");
+    await js(`(()=>{const v={areaX:10,areaY:10,areaW:330,areaH:330,margin:5};for(const k in v){const e=document.querySelector('[data-key='+k+']');e.value=v[k];e.dispatchEvent(new Event('input'));}})()`);
 
     // B3: lệnh trực tiếp qua /cmd, hiện phản hồi kể cả 409
     await js(`(()=>{document.getElementById('cmdInput').value='G1 X50 Y50 F3000';document.getElementById('btnCmdSend').click();})()`);
@@ -178,8 +254,9 @@ async function main() {
     console.log(`— A. Web nhúng (${path.basename(INO)}) ↔ ESP32 giả lập`);
     jsErr.length = 0;
     await send("Emulation.setDeviceMetricsOverride", { width: 480, height: 1300, deviceScaleFactor: 1, mobile: false });
-    await send("Page.navigate", { url: `${ESP}/` });
+    await send("Page.navigate", { url: `${ESP}/lite` });
     await waitFor("typeof doStop==='function'");
+    check("A0 web gọn ở /lite, có link về giao diện đầy đủ", await js("!!document.querySelector('a[href=\"/\"]')"));
     check("A3 bỏ mục tốc độ 6000", (await js("[...document.querySelectorAll('#spd option')].map(o=>o.value).join(',')")) === "1000,3000");
     await mockSet("stopFail=1");
     await js("doStop()");
@@ -206,8 +283,59 @@ async function main() {
     await js("cmd('G28')");
     check("A4 lệnh thường nhận 409 → báo 'Máy đang bận (409)'", await waitFor("document.getElementById('log').innerText.includes('Máy đang bận (409)')"));
     await mockSet("busy=0");
+
+    // A5: khổ giấy A4 trong web nhúng
+    const selPaper = (v) => js(`(()=>{const p=document.getElementById('pp');p.value='${v}';p.dispatchEvent(new Event('change'));})()`);
+    const sample = path.join(__dirname, "gcode_samples", "ngoai_hop_le.gcode");  // X 60..260, Y 60..200
+    await selPaper("a4p");
+    await setFile("#gf", sample);
+    check("A5 A4 dọc: file rộng tới X260 → báo điểm NGOÀI tờ giấy",
+      await waitFor("document.getElementById('pvi').textContent.includes('NGOÀI tờ giấy')"), await js("document.getElementById('pvi').textContent"));
+    let nGcode = (await mockLog()).filter((r) => r.path === "/gcode").length;
+    await js("uploadFile()");
+    check("A5 A4 dọc: chặn chạy file ra ngoài giấy (không gửi /gcode)",
+      await waitFor("document.getElementById('log').innerText.includes('NGOÀI tờ giấy — không chạy')") &&
+      (await mockLog()).filter((r) => r.path === "/gcode").length === nGcode);
+    await selPaper("a4l");
+    check("A5 A4 ngang: file nằm gọn trong tờ giấy", await waitFor("document.getElementById('pvi').textContent.includes('nằm gọn')"));
+    await shot("e2e_A5_kho_giay.png");
+    await js("uploadFile()");
+    check("A5 A4 ngang: gửi file lên /gcode",
+      await waitFor(`(async()=>0)() && document.getElementById('log').innerText.includes('Đang chạy: ngoai_hop_le.gcode')`));
+    const up = (await mockLog()).filter((r) => r.path === "/gcode").pop();
+    check("A6 dò vùng vẽ: đầu file có vòng G0 quanh khung bao X60..260 Y60..200 (cung tròn tới Y180)",
+      up && up.body.startsWith("G21 G90\nG0 Z1\nG0 X60 Y60\nG0 X260 Y60\nG0 X260 Y200\nG0 X60 Y200\nG0 X60 Y60\n; File G-code ngoài"),
+      up && JSON.stringify(up.body.slice(0, 90)));
+    check("A5 nhớ khổ giấy đã chọn (localStorage)", (await js("localStorage.getItem('pp')")) === "a4l");
+    await js("window.confirm=()=>true;drawA4Frame()");
+    await waitFor("document.getElementById('log').innerText.includes('Đang vẽ khung A4')");
+    const fr = (await mockLog()).filter((r) => r.path === "/gcode").pop();
+    check("A5 'Vẽ khung A4 lên bàn' gửi khung dọc + ngang qua /gcode",
+      fr && fr.body.includes("G1 X210 Y297") && fr.body.includes("G1 X297 Y210") && fr.body.startsWith("G21 G90"), fr && fr.body.slice(0, 80));
+    await selPaper("");
     await shot("e2e_A_web_nhung.png");
     check("A: không có lỗi JS", jsErr.length === 0, jsErr.join(" | "));
+
+    /* ================= C. Web chính do ESP32-S3 phục vụ (điện thoại) ================= */
+    console.log("— C. Web chính do ESP32-S3 phục vụ (web_assets.h) — màn hình điện thoại");
+    jsErr.length = 0;
+    await send("Emulation.setDeviceMetricsOverride", { width: 412, height: 915, deviceScaleFactor: 1, mobile: true });
+    await send("Page.navigate", { url: `${ESP}/` });
+    check("C1 trang / tải đủ index.html + styles.css + js/ (gzip)", await waitFor("!!window.PlotApp && !!window.PlotCore"));
+    check("C2 tự lấy địa chỉ ESP32 = địa chỉ trang", (await js("document.getElementById('espHost').value")) === "127.0.0.1:8081",
+      await js("document.getElementById('espHost').value"));
+    check("C3 tự kết nối WebSocket", await waitFor("document.getElementById('connPill').textContent==='Đã kết nối'"));
+    let nG = (await mockLog()).filter((r) => r.path === "/gcode").length;
+    await js("document.body.dataset.ready=''");
+    await js("document.getElementById('btnCalib').click()");
+    await waitFor("document.body.dataset.ready==='1'");
+    await js("document.getElementById('btnSend').click()");
+    check("C4 sinh G-code trên điện thoại và gửi lên /gcode",
+      await waitFor("document.getElementById('log').innerText.includes('ESP32-S3 đã nhận file')") &&
+      (await mockLog()).filter((r) => r.path === "/gcode").length === nG + 1);
+    await js("window.scrollTo(0,0)");
+    await shot("e2e_C_web_chinh_dien_thoai.png");
+    check("C: không có lỗi JS", jsErr.length === 0, jsErr.join(" | "));
     ws.close();
   } finally {
     chrome.kill(); mock.kill(); stat.close();

@@ -3,7 +3,9 @@
    - POST /gcode  → 200 | 409 (busy)            (giống esp32_plotter.ino)
    - POST /cmd    → 200 | 409 (busy)            (theo bản vá: lệnh bị bỏ → 409)
    - POST /stop   → 200 | lỗi (stopFail: 500, stopHang: không trả lời)
-   - GET  /       → trang web nhúng lấy từ chuỗi UI trong file .ino
+   - POST /resume → 200 nếu resume=1, ngược lại 409   (esp32s3_plotter.ino)
+   - GET  /, /styles.css, /js/*.js → web chính, lấy từ esp32s3_plotter/web_assets.h (gzip, như firmware)
+   - GET  /lite   → web gọn lấy từ chuỗi UI trong file .ino
    - GET  /_mock?busy=1&stopFail=0&stopHang=0  → đổi trạng thái giả lập
    - GET  /_log   → danh sách request đã nhận (JSON)
    CORS: Access-Control-Allow-Origin: * cho mọi phản hồi. */
@@ -13,8 +15,9 @@ const fs = require("fs");
 const path = require("path");
 
 const PORT = +(process.argv[2] || 8081);
-const INO = process.argv[3] || path.join(__dirname, "..", "esp32_plotter", "esp32_plotter.ino");
-const state = { busy: false, stopFail: false, stopHang: false };
+const { readAssets } = require("../tools/build-web.js");
+const INO = process.argv[3] || path.join(__dirname, "..", "esp32s3_plotter", "esp32s3_plotter.ino");
+const state = { busy: false, stopFail: false, stopHang: false, resume: false };
 const received = [];
 
 function uiHtml() {
@@ -40,7 +43,14 @@ const server = http.createServer((req, res) => {
       return send(200, JSON.stringify(state), "application/json");
     }
     if (url.pathname === "/_log") return send(200, JSON.stringify(received), "application/json");
-    if (url.pathname === "/" && req.method === "GET") return send(200, uiHtml(), "text/html; charset=utf-8");
+    if (url.pathname === "/lite" && req.method === "GET") return send(200, uiHtml(), "text/html; charset=utf-8");
+    if (req.method === "GET") {
+      const a = readAssets().assets[url.pathname];   // đọc lại mỗi lần: luôn đúng bản web_assets.h hiện tại
+      if (a) {
+        res.writeHead(200, { "Content-Type": a.type, "Content-Encoding": "gzip", "Cache-Control": "no-cache" });
+        return res.end(a.gz);
+      }
+    }
     if (req.method !== "POST") return send(404, "not found");
     received.push({ t: Date.now(), path: url.pathname, body: body.length > 200 ? body.slice(0, 200) + `…(${body.length} B)` : body,
       bytes: Buffer.byteLength(body), state: Object.assign({}, state) });
@@ -49,6 +59,7 @@ const server = http.createServer((req, res) => {
       return state.stopFail ? send(500, "fail") : send(200, "ok");
     }
     if (url.pathname === "/cmd") return state.busy ? send(409, "busy") : send(200, "ok");
+    if (url.pathname === "/resume") return state.busy ? send(409, "busy") : state.resume ? send(200, "ok") : send(409, "nothing to resume");
     if (url.pathname === "/gcode") {
       if (state.busy) return send(409, "busy: job running");
       if (!body.length) return send(400, "empty file");

@@ -1,5 +1,5 @@
 /* ================================================================
-   PlotCore — chuyển ảnh đường nét sang G-code cho máy vẽ ESP32 + Pico
+   PlotCore — chuyển ảnh đường nét sang G-code cho máy vẽ ESP32-S3
    ----------------------------------------------------------------
    JS thuần, không phụ thuộc DOM: chạy được trong trình duyệt
    (window.PlotCore) và trong Node (module.exports) để test.
@@ -16,7 +16,7 @@
 
   /* ----------------------------------------------------------------
      Hằng số lấy từ firmware — CHUẨN DUY NHẤT
-     pico_cnc/pico_cnc.ino, esp32_plotter/esp32_plotter.ino
+     esp32s3_plotter/esp32s3_plotter.ino (thuật toán giữ nguyên từ pico_cnc.ino)
      ---------------------------------------------------------------- */
   const FW = {
     stepsPerMmX: 80,      // STEPS_PER_MM_X
@@ -31,8 +31,8 @@
     zAngleDown: 105,      // Z_ANGLE_DOWN
     zSlewMsPerDeg: 8,     // Z_SLEW_DELAY_MS
     zSettleMs: 120,       // Z_SETTLE_MS
-    maxLineLen: 96,       // MAX_LINE_LEN (Pico cắt bỏ ký tự thừa)
-    endOfJob: "G28",      // gcodeTask (ESP32) tự gửi sau khi hết file (nếu không STOP)
+    maxLineLen: 96,       // MAX_LINE_LEN (firmware cắt bỏ ký tự thừa)
+    endOfJob: "G28",      // gcodeTask tự xếp thêm sau khi hết file (nếu không STOP)
   };
   /** Thời gian 1 lần đổi trạng thái bút: (|DOWN−UP| − 1)·slew + settle.
       Bước servo đầu tiên chạy ngay, mỗi bước sau chờ 8 ms → 54·8 + 120 = 552 ms. */
@@ -59,6 +59,7 @@
     frameW: 350, frameH: 350,  // hành trình đo trên máy thật: jog 7 × 50 mm mỗi trục (Y còn dư ~30 mm)
     areaX: 10, areaY: 10, areaW: 330, areaH: 330,  // vùng vẽ 10..340 mm, chừa 10 mm mỗi đầu
     margin: 5,
+    paper: "custom",      // "custom" | "a4p" | "a4l" — chọn khổ giấy thì vùng vẽ = tờ giấy (PAPERS)
     sizeMode: "fit",      // "fit" | "width" | "height"
     sizeMm: 200,
     cropToContent: true,  // [bật/tắt] bỏ nền trắng thừa quanh hình
@@ -67,17 +68,31 @@
     minStrokeMm: 1,       // mm
     joinTolMm: 0.5,       // mm
     optimizeOrder: true,
+    preTrace: true,       // [bật/tắt] dò vùng vẽ: nhấc bút chạy 1 vòng quanh khung bao trước khi vẽ
     // Máy
     drawFeed: 3000,       // mm/min — G1 F (modal, ghi 1 lần ở đầu file)
     travelFeed: 4800,     // mm/min — G0 F (modal riêng của G0: rapidRate)
     maxFeed: FW.maxSpeedMmS * 60,
     penTimeMs: PEN_MOVE_MS,
-    lineOverheadMs: 8,    // trễ mỗi dòng ESP32↔Pico (UART + chờ "ok") — ước lượng
-    maxFileKB: 1000,      // chặn gửi nếu vượt (SPIFFS)
+    lineOverheadMs: 8,    // trễ mỗi dòng — 8 ms là của UART ESP32↔Pico bản cũ; trên ESP32-S3 gần 0 (ước lượng dư)
+    maxFileKB: 1000,      // chặn gửi nếu vượt (bộ nhớ job: 4 MB PSRAM, 64 KB nếu không có PSRAM)
     homeX: 0, homeY: 0,   // vị trí bút khi bắt đầu job & sau G28
   };
 
   const MAX_LINE_LEN = FW.maxLineLen;
+
+  /* Khổ giấy: tờ giấy đặt ở góc dưới-trái (PAPER_ORIGIN), khớp khung A4 vẽ lên mặt bàn
+     lúc setup lần đầu (a4FrameJob). Máy đi ~330 × 330 mm → A4 dọc/ngang đều vừa, A3 thì không. */
+  const PAPER_ORIGIN = { x: 0, y: 0 };   // góc giấy = gốc (0,0) sau Set Zero
+  const PAPERS = {
+    a4p: { name: "A4 dọc", w: 210, h: 297, margin: 10 },
+    a4l: { name: "A4 ngang", w: 297, h: 210, margin: 10 },
+  };
+  /** Hình chữ nhật tờ giấy (mm) của opt.paper, hoặc null nếu "Tùy chỉnh". */
+  function paperRect(opt) {
+    const p = PAPERS[opt.paper];
+    return p ? { x: PAPER_ORIGIN.x, y: PAPER_ORIGIN.y, w: p.w, h: p.h, name: p.name } : null;
+  }
   const PEN_UP = "G0 Z1";    // Z > 0 → Z_ANGLE_UP   (Z_MAP_MODE 0)
   const PEN_DOWN = "G1 Z0";  // Z ≤ 0 → Z_ANGLE_DOWN
 
@@ -925,7 +940,7 @@
     const m = /^\s*[-+]?(\d+\.?\d*|\.\d+)/.exec(s);
     return m ? parseFloat(m[0]) : 0;
   }
-  /** hasParm/parseParm của Pico: khóa ở đầu dòng hoặc ngay sau dấu cách/tab. */
+  /** hasParm/parseParm của firmware: khóa ở đầu dòng hoặc ngay sau dấu cách/tab. */
   function picoParm(line, key) {
     for (let i = 0; i < line.length; i++) {
       if (line[i] === key && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t"))
@@ -959,12 +974,12 @@
   }
 
   /**
-   * Chạy "khô" G-code theo đúng cách ESP32 + Pico xử lý:
-   *  - ESP32 bỏ dòng trống/";"/"(", cắt comment ";", gửi từng dòng, chờ "ok"
-   *  - Pico: G90/G91/G20/G21/G94 modal; F của G0 → rapidRate, F khác → feedRate
+   * Chạy "khô" G-code theo đúng cách firmware ESP32-S3 xử lý:
+   *  - Lõi 0 (gcodeTask) bỏ dòng trống/";"/"(", cắt comment ";", xếp từng dòng sang lõi 1
+   *  - Lõi 1 (processGCode): G90/G91/G20/G21/G94 modal; F của G0 → rapidRate, F khác → feedRate
    *  - Tọa độ → bước bằng (long)(mm·steps/mm) (cắt phần lẻ)
    *  - Z>0 → góc UP, Z≤0 → DOWN; chỉ tốn thời gian khi góc thực sự đổi
-   *  - Hết file (không STOP): ESP32 gửi thêm G28 → nhấc bút, về (0,0) bằng rapidRate
+   *  - Hết file (không STOP): firmware chạy thêm G28 → nhấc bút, về (0,0) bằng rapidRate
    */
   function estimateJob(text, opt) {
     const st = {
@@ -973,8 +988,9 @@
     };
     let abs = true, mm = true;
     let feed = FW.defaultFeedMmS, rapid = FW.defaultRapidMmS;
-    let sx = 0, sy = 0; // vị trí theo bước (Pico khởi động ở 0,0)
+    let sx = 0, sy = 0; // vị trí theo bước (firmware khởi động ở 0,0)
     let angle = FW.zAngleUp;
+    st.penMs += opt.penTimeMs; // PENCAL: firmware nhấc bút cưỡng bức, luôn chờ đủ 1 lần nhấc trước mỗi job
     const run = (raw, isHomeReturn) => {
       let line = raw.trim();
       const sc = line.indexOf(";");
@@ -1028,21 +1044,21 @@
       }
     };
     for (const raw of text.split("\n")) run(raw, false);
-    run(FW.endOfJob, true); // ESP32 tự gửi khi hết file
+    run(FW.endOfJob, true); // firmware tự chạy khi hết file
     st.timeSec = st.moveUs / 1e6 + st.penMs / 1000 + st.commMs / 1000;
     return st;
   }
 
   /**
    * Phân tích file G-code BẤT KỲ (file có sẵn, không do web sinh) theo đúng cách
-   * ESP32 + Pico xử lý từng dòng. Trả về lỗi/cảnh báo có số dòng, nét để xem trước
+   * firmware xử lý từng dòng. Trả về lỗi/cảnh báo có số dòng, nét để xem trước
    * và thống kê thời gian (cùng mô hình với estimateJob, có thêm cung G2/G3, G4).
    *
    * Lỗi (chặn gửi): dòng > 96 ký tự, dòng Z đứng một mình, M3/M5, STOP trong file,
-   *   thiếu dấu cách (G1X10 — Pico không đọc được tham số), dòng tọa độ không có G
-   *   (Pico không có G1 modal → bỏ qua dòng), nhiều lệnh/dòng, G2/G3 dạng R,
-   *   điểm (cả G0 và điểm trên cung) ngoài vùng vẽ, file vượt ngưỡng SPIFFS.
-   * Cảnh báo: lệnh Pico bỏ qua, F > 4800 (bị kẹp), G0 khi bút hạ, G92/M18/RELEASE trong file.
+   *   thiếu dấu cách (G1X10 — firmware không đọc được tham số), dòng tọa độ không có G
+   *   (firmware không có G1 modal → bỏ qua dòng), nhiều lệnh/dòng, G2/G3 dạng R,
+   *   điểm (cả G0 và điểm trên cung) ngoài vùng vẽ, file vượt ngưỡng an toàn.
+   * Cảnh báo: lệnh firmware bỏ qua, F > 4800 (bị kẹp), G0 khi bút hạ, G92/M18/RELEASE trong file.
    */
   function analyzeGcode(text, userOpt) {
     const opt = Object.assign({}, DEFAULTS, userOpt);
@@ -1059,6 +1075,7 @@
     const ay0 = opt.areaY - 1e-6, ay1 = opt.areaY + opt.areaH + 1e-6;
     let abs = true, mm = true, feed = FW.defaultFeedMmS, rapid = FW.defaultRapidMmS;
     let sx = 0, sy = 0, angle = FW.zAngleUp;
+    st.penMs += opt.penTimeMs; // PENCAL trước mỗi job (xem estimateJob)
     const strokes = [];
     let cur = null;
     let fWarned = false;
@@ -1096,7 +1113,7 @@
       addLen(Math.hypot(dx / FW.stepsPerMmX, dy / FW.stepsPerMmY), isHome);
       if (cur) cur.push(posMm());
     };
-    /** arcInterpolate() của Pico: tâm = vị trí + (I,J), chia đoạn theo ARC_TOLERANCE 0.05 mm. */
+    /** arcInterpolate() của firmware: tâm = vị trí + (I,J), chia đoạn theo ARC_TOLERANCE 0.05 mm. */
     const arc = (ln, I, J, tx, ty, cw, reqSpd, check) => {
       const [curX, curY] = posMm();
       const cx = curX + I, cy = curY + J, r = Math.hypot(I, J);
@@ -1125,7 +1142,7 @@
 
     const lines = text.split("\n");
     const runLine = (raw, ln, isEnd) => {
-      // ---- ESP32 (gcodeTask + sendLineToPico)
+      // ---- Lõi 0 (gcodeTask + queueLine)
       let line = raw.trim();
       if (!line || line[0] === ";" || line[0] === "(") return;
       const sc = line.indexOf(";");
@@ -1134,11 +1151,12 @@
       st.linesSent++;
       st.commMs += opt.lineOverheadMs;
       const check = !isEnd;
-      if (check && line.length > FW.maxLineLen) err(ln, `dài ${line.length} ký tự — Pico chỉ giữ ${FW.maxLineLen} ký tự đầu`);
-      // ---- Pico loop(): lệnh đặc biệt so khớp nguyên dòng
+      if (check && line.length > FW.maxLineLen) err(ln, `dài ${line.length} ký tự — firmware chỉ giữ ${FW.maxLineLen} ký tự đầu`);
+      // ---- Lõi 1 executeLine(): lệnh đặc biệt so khớp nguyên dòng
       const U = line.toUpperCase();
-      if (U === "STOP") { err(ln, "STOP nằm trong file — Pico sẽ dừng và xóa bộ đệm"); return; }
+      if (U === "STOP") { err(ln, "STOP nằm trong file — firmware sẽ dừng và xóa bộ đệm"); return; }
       if (U === "PENUP") { setAngle(FW.zAngleUp); return; }
+      if (U === "PENCAL") { st.penMs += opt.penTimeMs; angle = FW.zAngleUp; return; }
       if (U === "PENDOWN") { setAngle(FW.zAngleDown); return; }
       if (U === "STATUS") return;
       if (U === "HOLD") return;
@@ -1157,13 +1175,13 @@
       }).join(" ");
       if (!L) return;
       if (check) {
-        if (/^Z/.test(L)) { err(ln, `"${raw.trim()}" — dòng Z đứng một mình, Pico hiểu là GÓC SERVO`); return; }
+        if (/^Z/.test(L)) { err(ln, `"${raw.trim()}" — dòng Z đứng một mình, firmware hiểu là GÓC SERVO`); return; }
         if (/^M0*[35](\s|$)/.test(L)) { err(ln, `"${raw.trim()}" — M3/M5 bật/tắt chân spindle, không dùng cho bút`); return; }
-        if (/[0-9.][A-Z]/.test(L)) { err(ln, `"${raw.trim()}" — thiếu dấu cách giữa các từ, Pico không đọc được tham số`); return; }
-        if (/^[XYIJF]/.test(L)) { err(ln, `"${raw.trim()}" — không có lệnh G (Pico không nhớ G1/G0 modal) → bị bỏ qua`); return; }
-        if (/^N\d+/.test(L)) { err(ln, `"${raw.trim()}" — số thứ tự dòng N… làm Pico bỏ qua cả dòng`); return; }
+        if (/[0-9.][A-Z]/.test(L)) { err(ln, `"${raw.trim()}" — thiếu dấu cách giữa các từ, firmware không đọc được tham số`); return; }
+        if (/^[XYIJF]/.test(L)) { err(ln, `"${raw.trim()}" — không có lệnh G (firmware không nhớ G1/G0 modal) → bị bỏ qua`); return; }
+        if (/^N\d+/.test(L)) { err(ln, `"${raw.trim()}" — số thứ tự dòng N… làm firmware bỏ qua cả dòng`); return; }
         const words = L.match(/(^|\s)[GM]\d+/g) || [];
-        if (words.length > 1) { err(ln, `"${raw.trim()}" — nhiều lệnh trên 1 dòng, Pico chỉ chạy lệnh đầu`); return; }
+        if (words.length > 1) { err(ln, `"${raw.trim()}" — nhiều lệnh trên 1 dòng, firmware chỉ chạy lệnh đầu`); return; }
       }
       const isRapid = L.startsWith("G00") || L.startsWith("G0 ") || L === "G0";
       const isG1 = L.startsWith("G01") || L.startsWith("G1 ") || L === "G1";
@@ -1174,7 +1192,7 @@
       const uf = mm ? 1 : 25.4;
       if (!isNaN(pf)) {
         if (check && pf * uf > FW.maxSpeedMmS * 60 && !fWarned) {
-          warn(ln, `F${pf} vượt ${FW.maxSpeedMmS * 60} mm/min — Pico kẹp ở ${FW.maxSpeedMmS} mm/s`); fWarned = true;
+          warn(ln, `F${pf} vượt ${FW.maxSpeedMmS * 60} mm/min — firmware kẹp ở ${FW.maxSpeedMmS} mm/s`); fWarned = true;
         }
         const v = arduinoConstrain(pf / 60 * uf, 0.1, FW.maxSpeedMmS);
         if (isRapid) rapid = v; else feed = v;
@@ -1186,7 +1204,7 @@
       const hasXY = !isNaN(px) || !isNaN(py);
       if (isG2 || isG3) {
         if (check && isNaN(pi) && isNaN(pj)) {
-          err(ln, `"${raw.trim()}" — cung dạng R không được hỗ trợ (Pico chỉ hiểu I/J)`); return;
+          err(ln, `"${raw.trim()}" — cung dạng R không được hỗ trợ (firmware chỉ hiểu I/J)`); return;
         }
         if (check) checkPt(ln, tx, ty, "điểm cuối cung");
         arc(ln, isNaN(pi) ? 0 : pi * uf, isNaN(pj) ? 0 : pj * uf, tx, ty, isG2, feed, check);
@@ -1216,26 +1234,51 @@
       } else if (L.startsWith("M30") || L.startsWith("M2 ") || L === "M2") {
         setAngle(FW.zAngleUp);
       } else if (check && !/^Z/.test(L)) {
-        warn(ln, `"${raw.trim()}" — Pico không hỗ trợ, bỏ qua`);
+        warn(ln, `"${raw.trim()}" — firmware không hỗ trợ, bỏ qua`);
       }
     };
     lines.forEach((raw, i) => runLine(raw, i + 1, false));
-    runLine(FW.endOfJob, lines.length + 1, true); // ESP32 tự gửi G28 khi hết file
+    runLine(FW.endOfJob, lines.length + 1, true); // firmware tự chạy G28 khi hết file
     if (cur && cur.length > 1) strokes.push(cur);
     if (text.length > opt.maxFileKB * 1000)
-      errors.unshift(`File ${(text.length / 1000).toFixed(0)} KB vượt ngưỡng an toàn ${opt.maxFileKB} KB (SPIFFS) — chặn gửi`);
+      errors.unshift(`File ${(text.length / 1000).toFixed(0)} KB vượt ngưỡng an toàn ${opt.maxFileKB} KB — chặn gửi`);
     st.timeSec = st.moveUs / 1e6 + st.penMs / 1000 + st.commMs / 1000 + st.dwellMs / 1000;
     return { ok: errors.length === 0, errors, warnings, outside, strokes, est: st, lines: lines.length };
   }
 
   /**
-   * Sinh G-code CHỈ gồm các lệnh mà parser Pico hiểu:
+   * Sinh G-code CHỈ gồm các lệnh mà parser của firmware hiểu:
    *   G21 G90           — modal (applyModalWords)
    *   G0 Z1 / G1 Z0     — nhấc / hạ bút (Z_MAP_MODE 0)
    *   G0 F.. / G1 F..   — đặt rapidRate / feedRate một lần (F modal riêng cho G0 và G1)
    *   G0 X Y / G1 X Y   — di chuyển (2 chữ số thập phân; 1 bước = 0.0125 mm)
-   * Không có lệnh kết thúc: ESP32 tự gửi G28 (nhấc bút + về 0,0) sau dòng cuối.
+   * Không có lệnh kết thúc: firmware tự chạy G28 (nhấc bút + về 0,0) sau dòng cuối.
    */
+  /* Dò vùng vẽ: bút NHẤC, chạy G0 một vòng quanh khung bao của mọi điểm sẽ tới,
+     để người dùng nhìn xem có vật cản (kẹp giấy, dây, mép khung…) trước khi hạ bút.
+     Trả về các dòng G0 và quãng đường thêm vào so với không dò. */
+  function traceBox(points) {
+    const b = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    for (const [x, y] of points) {
+      b.x0 = Math.min(b.x0, x); b.x1 = Math.max(b.x1, x);
+      b.y0 = Math.min(b.y0, y); b.y1 = Math.max(b.y1, y);
+    }
+    return isFinite(b.x0) ? b : null;
+  }
+  function traceLines(box) {
+    const c = [[box.x0, box.y0], [box.x1, box.y0], [box.x1, box.y1], [box.x0, box.y1], [box.x0, box.y0]];
+    const lines = [];
+    for (const [x, y] of c) {
+      const l = `G0 X${fmt(x)} Y${fmt(y)}`;
+      if (lines[lines.length - 1] !== l) lines.push(l);
+    }
+    return lines;
+  }
+  /** Chèn vòng dò vào đầu file .gcode có sẵn (chế độ tuyệt đối, mm; trả lại G90 G21 không cần vì là mặc định firmware). */
+  function withTrace(text, box) {
+    return ["; Do vung ve (nhac but, chay quanh khung bao)", "G21 G90", PEN_UP].concat(traceLines(box)).join("\n") + "\n" + text;
+  }
+
   function generateGcode(strokes, opt, info) {
     const drawFeed = Math.round(Math.max(60, Math.min(opt.drawFeed, opt.maxFeed, FW.maxSpeedMmS * 60)));
     const travelFeed = Math.round(Math.max(60, Math.min(opt.travelFeed, opt.maxFeed, FW.maxSpeedMmS * 60)));
@@ -1257,18 +1300,30 @@
       body.push(PEN_UP);
     }
     const setup = ["G21 G90", PEN_UP, `G0 F${travelFeed}`, `G1 F${drawFeed}`];
-    // Ước lượng trên chính text sẽ gửi (không tính comment — ESP32 bỏ qua comment)
+    const box = opt.preTrace ? traceBox(strokes.flat()) : null;
+    const trace = box ? traceLines(box) : [];
+    let traceLen = 0;
+    if (box) {
+      const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+      const home = [opt.homeX, opt.homeY], c0 = [box.x0, box.y0], first = strokes.find((s) => s.length)[0];
+      traceLen = d(home, c0) + 2 * (box.x1 - box.x0) + 2 * (box.y1 - box.y0) + d(c0, first) - d(home, first);
+    }
+    if (trace.length && trace[trace.length - 1] === body[0]) body.shift(); // vòng dò kết thúc đúng điểm đầu nét 1
+    body.unshift(...trace);
+    // Ước lượng trên chính text sẽ gửi (không tính comment — firmware bỏ qua comment)
     const est = estimateJob(setup.concat(body).join("\n"), opt);
     const mmss = (t) => `${Math.floor(t / 60)} min ${Math.round(t % 60)} s`;
     const header = [
-      "; Image to G-code - May ve IoT (ESP32 + Pico)",
+      "; Image to G-code - May ve IoT (ESP32-S3)",
       `; Che do: ${info.label || (opt.mode === "contour" ? "duong vien" : "duong tam")}`,
       `; Ban ve: ${fmt(info.drawW)} x ${fmt(info.drawH)} mm, goc X${fmt(info.ox)} Y${fmt(info.oy)}`,
       `; Vung ve: X${fmt(opt.areaX)}..${fmt(opt.areaX + opt.areaW)} Y${fmt(opt.areaY)}..${fmt(opt.areaY + opt.areaH)}`,
       `; Feed: G1 ${drawFeed} mm/min, G0 ${travelFeed} mm/min (modal)`,
       `; So net: ${strokesOut}, so lan nhac but: ${strokesOut}`,
+      box ? `; Do vung ve truoc khi ve: nhac but, chay quanh X${fmt(box.x0)}..${fmt(box.x1)} Y${fmt(box.y0)}..${fmt(box.y1)}`
+          : "; Khong do vung ve",
       `; Quang duong ve: ${fmt(est.drawLen)} mm, chay khong: ${fmt(est.travelLen)} mm`,
-      `; Thoi gian uoc tinh: ${mmss(est.timeSec)} (gom G28 do ESP32 gui cuoi job)`,
+      `; Thoi gian uoc tinh: ${mmss(est.timeSec)} (gom G28 may tu chay cuoi job)`,
     ];
     const text = header.concat(setup, body).join("\n") + "\n";
     return {
@@ -1278,6 +1333,7 @@
         drawLen: est.drawLen, travelLen: est.travelLen, homeReturnLen: est.homeReturnLen,
         timeSec: est.timeSec, moveSec: est.moveUs / 1e6, penSec: est.penMs / 1000, commSec: est.commMs / 1000,
         lines: header.length + setup.length + body.length, linesSent: est.linesSent, bytes: text.length,
+        traceLen, traceLines: trace.length, traceBox: box,
         drawFeed, travelFeed,
       },
     };
@@ -1335,6 +1391,31 @@
   }
 
   /* ================================================================
+     5c. KHUNG A4 — setup lần đầu: vẽ lên MẶT BÀN 2 khung A4 chung góc dưới-trái PAPER_ORIGIN
+     (dọc 210 × 297 và ngang 297 × 210) để từ đó đặt giấy theo vạch. Không phụ thuộc vùng vẽ
+     đang chọn: kiểm tra trong vùng bao của 2 khung.
+     ================================================================ */
+  function a4FrameJob(userOpt) {
+    const base = Object.assign({}, DEFAULTS, userOpt);
+    const { x, y } = PAPER_ORIGIN;
+    const P = PAPERS.a4p, L = PAPERS.a4l;
+    // Một nét liền: hết khung dọc quay về góc chung rồi đi tiếp khung ngang → hạ bút 1 lần
+    const strokes = [[
+      [x, y], [x + P.w, y], [x + P.w, y + P.h], [x, y + P.h], [x, y],
+      [x + L.w, y], [x + L.w, y + L.h], [x, y + L.h], [x, y],
+    ]];
+    const W = Math.max(P.w, L.w), H = Math.max(P.h, L.h);
+    const opt = Object.assign({}, base, { areaX: x, areaY: y, areaW: W, areaH: H, margin: 0 });
+    const info = { label: "khung A4 doc 210x297 + ngang 297x210 (setup mat ban)", drawW: W, drawH: H, ox: x, oy: y };
+    const gcode = generateGcode(strokes, opt, info);
+    gcode.validation = validateGcode(gcode.text, opt);
+    if (x + W > base.frameW || y + H > base.frameH)
+      gcode.validation.errors.push(`Khung A4 vượt khung máy ${base.frameW}×${base.frameH} mm`), gcode.validation.ok = false;
+    const home = [opt.homeX, opt.homeY];
+    return { opt, strokes, info, gcode, travelBefore: travelLength(strokes, home, home) };
+  }
+
+  /* ================================================================
      6. KIỂM TRA G-CODE (độc lập với bộ sinh — phân tích lại text)
      ================================================================ */
   function validateGcode(text, opt) {
@@ -1346,7 +1427,7 @@
     let x = opt.homeX, y = opt.homeY;
     const maxF = FW.maxSpeedMmS * 60;
     const NUM = "(\\d+(?:\\.\\d{1,3})?)";
-    // Tập lệnh web được phép sinh — mỗi mẫu là 1 lệnh mà parser Pico xử lý đúng ý
+    // Tập lệnh web được phép sinh — mỗi mẫu là 1 lệnh mà parser của firmware xử lý đúng ý
     const RE_MODAL = /^(G21|G90)( (G21|G90))*$/;
     const RE_PEN = new RegExp(`^G([01]) Z(-?${NUM})$`);
     const RE_FEED = new RegExp(`^G([01]) F${NUM}$`);
@@ -1355,12 +1436,12 @@
     const push = (arr, msg) => { if (arr.length < 50) arr.push(msg); };
     lines.forEach((raw, i) => {
       const ln = i + 1;
-      if (raw.length > MAX_LINE_LEN) push(errors, `Dòng ${ln}: dài ${raw.length} ký tự (> ${MAX_LINE_LEN}, Pico cắt bỏ phần thừa)`);
+      if (raw.length > MAX_LINE_LEN) push(errors, `Dòng ${ln}: dài ${raw.length} ký tự (> ${MAX_LINE_LEN}, firmware cắt bỏ phần thừa)`);
       const code = raw.replace(/;.*$/, "").trim().toUpperCase();
       if (!code) return;
       // Lỗi cụ thể, dễ hiểu
-      if (/^Z/.test(code)) { push(errors, `Dòng ${ln}: dòng Z đứng một mình "${raw}" (Pico hiểu là góc servo)`); return; }
-      if (/(^|\s)M0*[35](\s|$|[A-Z])/.test(code)) { push(errors, `Dòng ${ln}: không được dùng M3/M5 (Pico bật chân spindle)`); return; }
+      if (/^Z/.test(code)) { push(errors, `Dòng ${ln}: dòng Z đứng một mình "${raw}" (firmware hiểu là góc servo)`); return; }
+      if (/(^|\s)M0*[35](\s|$|[A-Z])/.test(code)) { push(errors, `Dòng ${ln}: không được dùng M3/M5 (firmware bật chân spindle)`); return; }
       const words = code.match(/[GM]\d+(\.\d+)?/g) || [];
       const modalWords = words.filter((w) => /^G(20|21|90|91|94)$/.test(w));
       if (words.length - modalWords.length > 1) { push(errors, `Dòng ${ln}: nhiều hơn 1 lệnh "${raw}"`); return; }
@@ -1376,7 +1457,7 @@
         return;
       }
       if ((m = RE_FEED.exec(code))) {
-        if (parseFloat(m[2]) > maxF) push(errors, `Dòng ${ln}: F${m[2]} vượt ${maxF} mm/min (Pico kẹp ở ${FW.maxSpeedMmS} mm/s)`);
+        if (parseFloat(m[2]) > maxF) push(errors, `Dòng ${ln}: F${m[2]} vượt ${maxF} mm/min (firmware kẹp ở ${FW.maxSpeedMmS} mm/s)`);
         return;
       }
       if ((m = RE_MOVE.exec(code))) {
@@ -1394,7 +1475,7 @@
     });
     if (penDown) push(errors, "Cuối file bút vẫn đang hạ");
     if (text.length > opt.maxFileKB * 1000)
-      push(errors, `File ${(text.length / 1000).toFixed(0)} KB vượt ngưỡng an toàn ${opt.maxFileKB} KB (SPIFFS) — chặn gửi. ` +
+      push(errors, `File ${(text.length / 1000).toFixed(0)} KB vượt ngưỡng an toàn ${opt.maxFileKB} KB — chặn gửi. ` +
         "Tăng dung sai RDP, giảm kích thước bản vẽ hoặc bỏ bớt chi tiết.");
     return { ok: errors.length === 0, errors, warnings, outside };
   }
@@ -1478,6 +1559,7 @@
     centerlineStrokes, contourStrokes, smoothStroke, rdp, joinStrokes, orderStrokes,
     travelLength, polyLength, computePlacement, generateGcode, validateGcode, createPipeline,
     calibrationStrokes, calibrationJob, CALIB_SPACINGS, analyzeGcode,
+    PAPERS, PAPER_ORIGIN, paperRect, a4FrameJob, traceBox, traceLines, withTrace,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = PlotCore;
   else root.PlotCore = PlotCore;

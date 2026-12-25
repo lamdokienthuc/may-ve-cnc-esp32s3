@@ -10,10 +10,10 @@
   <header class="topbar">
     <div class="brand">
       <h1>Ảnh → G-code</h1>
-      <span class="sub">Máy vẽ ESP32 + Pico · ảnh đường nét</span>
+      <span class="sub">Máy vẽ ESP32-S3 · ảnh đường nét</span>
     </div>
     <div class="conn">
-      <label class="inline">ESP32
+      <label class="inline">ESP32-S3
         <input id="espHost" type="text" value="192.168.4.1" spellcheck="false" />
       </label>
       <button id="btnConnect" class="btn">Kết nối</button>
@@ -61,6 +61,13 @@
 
       <details open>
         <summary>Kích thước &amp; vùng vẽ</summary>
+        <label class="row" title="Chọn khổ giấy: vùng vẽ = tờ giấy đặt ở góc gốc X0 Y0 (trùng khung A4 đã vẽ lên mặt bàn bằng nút 'Khung A4 (setup)')">Khổ giấy
+          <select data-key="paper">
+            <option value="custom" selected>Tùy chỉnh</option>
+            <option value="a4p">A4 dọc (210×297)</option>
+            <option value="a4l">A4 ngang (297×210)</option>
+          </select>
+        </label>
         <div class="grid2">
           <label>Gốc X (mm)<input data-key="areaX" type="number" step="1" value="10" /></label>
           <label>Gốc Y (mm)<input data-key="areaY" type="number" step="1" value="10" /></label>
@@ -93,13 +100,14 @@
 
       <details open>
         <summary>Tốc độ &amp; file</summary>
+        <label class="check" title="Trước khi hạ bút: nhấc bút, chạy 1 vòng quanh khung bao của hình để kiểm tra vùng vẽ không có vật cản. Nếu thấy vướng, bấm STOP."><input data-key="preTrace" type="checkbox" checked /> Dò vùng vẽ trước khi vẽ (nhấc bút, chạy quanh khung bao)</label>
         <label class="row">Feed vẽ <span class="unit-in"><input data-key="drawFeed" type="number" min="60" max="4800" step="100" value="3000" /> mm/min</span></label>
         <label class="row">Feed chạy không <span class="unit-in"><input data-key="travelFeed" type="number" min="60" max="4800" step="100" value="4800" /> mm/min</span></label>
         <label class="row">Feed tối đa <span class="unit-in"><input data-key="maxFeed" type="number" min="60" max="4800" step="100" value="4800" /> mm/min</span></label>
         <label class="row">Nhấc/hạ bút <span class="unit-in"><input data-key="penTimeMs" type="number" min="0" step="1" value="552" /> ms</span></label>
-        <p class="hint">Theo pico_cnc.ino: (105−50−1)·8 ms + 120 ms settle = 552 ms.</p>
+        <p class="hint">Theo esp32s3_plotter.ino: (105−50−1)·8 ms + 120 ms settle = 552 ms.</p>
         <label class="row">Trễ mỗi dòng <span class="unit-in"><input data-key="lineOverheadMs" type="number" min="0" step="1" value="8" /> ms</span></label>
-        <p class="hint">ESP32 gửi từng dòng và chờ "ok" từ Pico qua UART 115200. Ước lượng — hiệu chỉnh sau khi đo một job thật.</p>
+        <p class="hint">Trên ESP32-S3 các dòng đi qua hàng đợi trong chip nên trễ gần 0; 8 ms là giá trị của bản ESP32 + Pico cũ, giữ để ước lượng dư. Hiệu chỉnh sau khi đo một job thật.</p>
         <label class="row">Chặn gửi khi file vượt <span class="unit-in"><input data-key="maxFileKB" type="number" min="10" step="50" value="1000" /> KB</span></label>
       </details>
       <button id="btnReset" class="btn ghost small">Khôi phục mặc định</button>
@@ -127,7 +135,7 @@
 
       <section class="card" id="cardPreview">
         <h2><span class="step">3</span> Xem trước đường vẽ
-          <span class="legend"><i class="lg-draw"></i>nét vẽ <i class="lg-travel"></i>chạy không <i class="lg-area"></i>vùng vẽ <i class="lg-pen"></i>bút / vết đã vẽ</span>
+          <span class="legend"><i class="lg-draw"></i>nét vẽ <i class="lg-travel"></i>chạy không <i class="lg-area"></i>vùng vẽ <i class="lg-paper"></i>tờ giấy <i class="lg-pen"></i>bút / vết đã vẽ</span>
         </h2>
         <div class="canvas-wrap preview-wrap">
           <canvas id="previewCanvas"></canvas>
@@ -142,8 +150,11 @@
         <div class="actions">
           <button id="btnSend" class="btn primary" disabled>Gửi lên máy</button>
           <button id="btnStop" class="btn danger">STOP</button>
+          <button id="btnResume" class="btn resume" disabled title="Vẽ tiếp job vừa bị STOP: nhấc bút, về đúng chỗ dừng, hạ bút rồi vẽ tiếp. Không dùng được sau khi Tắt motor hoặc Set Zero.">Tiếp tục</button>
+          <button id="btnGoHome" class="btn" title="G28: nhấc bút, về gốc (0,0). Sau đó vẫn bấm Tiếp tục được.">Về Home</button>
           <button id="btnDownload" class="btn" disabled>Tải .gcode</button>
           <button id="btnCalib" class="btn" title="Sinh G-code đo độ chính xác máy: vuông 100 mm, tròn Ø80 (360 cạnh), vạch song song 2…0,2 mm">Mẫu hiệu chuẩn</button>
+          <button id="btnA4Frame" class="btn" title="Setup lần đầu: vẽ lên MẶT BÀN 2 khung A4 (dọc 210×297 và ngang 297×210) chung góc gốc X0 Y0, để sau này đặt giấy theo vạch">Khung A4 (setup)</button>
           <button id="btnExtFile" class="btn" title="Mở file .gcode làm sẵn: kiểm tra tương thích firmware, xem trước, ước lượng thời gian rồi mới gửi">Gửi file .gcode có sẵn</button>
           <input id="extFileInput" type="file" accept=".gcode,.nc,.ngc,.gc,.txt" hidden />
         </div>

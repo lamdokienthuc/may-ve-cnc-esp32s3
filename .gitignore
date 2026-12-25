@@ -1,2 +1,6 @@
 ﻿docs/
 test/output/
+secrets.h
+
+# Biểu mẫu báo cáo của Khoa (không phải mã nguồn)
+KTMT_Bieu mau*/
