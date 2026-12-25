@@ -5,7 +5,7 @@
 </p>
 
 **Video demo và tài liệu:** [Google Drive](https://drive.google.com/drive/folders/1qcvygMbAfRwJZWyDo7XucU_DSysAIUE8?usp=drive_link)
-· Đồ án chuyên ngành – Nhóm N09, Khoa Kỹ thuật Máy tính, UIT · GVHD: ThS. Trần Hoàng Lộc
+· Đồ án CE339.R11 – Nhóm N09, Khoa Kỹ thuật Máy tính, UIT
 
 Web chuyển **ảnh đường nét** (tranh nét, chữ viết, sketch đen trắng) thành G-code cho máy vẽ của đồ án, rồi gửi qua Wi-Fi tới ESP32-S3.
 Firmware `esp32s3_plotter/` là **chuẩn duy nhất**: mọi lệnh, giới hạn và mô hình thời gian của web đều lấy từ đó (`FW` trong `js/core.js`).
